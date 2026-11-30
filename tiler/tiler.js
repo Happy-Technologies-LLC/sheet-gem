@@ -17,6 +17,9 @@ const pdfjsDir = path.dirname(createRequire(import.meta.url).resolve("pdfjs-dist
 // pdf.js in Node hands these straight to fs.readFile after appending a filename, so they must be plain paths ending in a separator.
 const asset = d => path.join(pdfjsDir, d) + path.sep;
 
+const openPdf = buf => pdfjs.getDocument({ data: new Uint8Array(buf), standardFontDataUrl: asset("standard_fonts"), cMapUrl: asset("cmaps"),
+  wasmUrl: asset("wasm"), isEvalSupported: false });
+
 async function render(page, dpi) {
   const viewport = page.getViewport({ scale: dpi / 72 });
   const w = Math.round(viewport.width), h = Math.round(viewport.height);
@@ -49,8 +52,7 @@ export function borderBox({ data, w, h }, dark = 110) {
 }
 
 async function loadTiles(buf, dpi, pages, log) {
-  const task = pdfjs.getDocument({ data: new Uint8Array(buf), standardFontDataUrl: asset("standard_fonts"), cMapUrl: asset("cmaps"),
-    wasmUrl: asset("wasm"), isEvalSupported: false });
+  const task = openPdf(buf);
   const doc = await task.promise;
   const idx = pages ?? [...Array(doc.numPages).keys()];
   const found = [];
