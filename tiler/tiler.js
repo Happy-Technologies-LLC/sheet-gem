@@ -8,6 +8,7 @@ import { INK, dilate, dilate1D, erode, label, fillHoles, transpose, rot90 } from
 import { pack } from "./pack.js";
 
 export const PAPERS = { A0: [841, 1189], A1: [594, 841], A2: [420, 594], A3: [297, 420], "ARCH-E": [914, 1219], "ARCH-D": [610, 914] };
+const FOOT = (i, n) => `Sheet ${i}/${n} - print at 100% / Actual Size. Verify the test square before cutting.`;
 const median = a => { const s = [...a].sort((x, y) => x - y); return s[s.length >> 1]; };
 const groups = idx => { const g = []; for (const i of idx) { if (g.length && i - g.at(-1).at(-1) === 1) g.at(-1).push(i); else g.push([i]); } return g; };
 const mean = a => a.reduce((s, v) => s + v, 0) / a.length;
@@ -30,12 +31,21 @@ async function render(page, dpi) {
   return { data, w, h };
 }
 
-function borderBox({ data, w, h }) {
-  const cs = new Int32Array(w), rs = new Int32Array(h);
-  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (data[y * w + x] < 110) { cs[x]++; rs[y]++; }
-  const gx = groups([...cs.keys()].filter(x => cs[x] > h * 0.6)), gy = groups([...rs.keys()].filter(y => rs[y] > w * 0.6));
+// Page borders come solid, dashed or dotted (dashes cover only ~35-45% of the line), so a line is judged by how much of
+// its own extent is inked, not by the page height: a column qualifies when its ink spans at least 60% of the page and
+// fills at least 30% of that span. `dark` is the ink cut-off; thumbnails are rendered so small that a hairline border
+// anti-aliases to mid grey, so they pass a more lenient one. Text can't fake it: a letter-stem column is neither that
+// long nor that regular, and both axes must produce a box covering at least half the page.
+export function borderBox({ data, w, h }, dark = 110) {
+  const cs = new Int32Array(w), rs = new Int32Array(h), cf = new Int32Array(w).fill(h), cl = new Int32Array(w).fill(-1), rf = new Int32Array(h).fill(w), rl = new Int32Array(h).fill(-1);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (data[y * w + x] < dark) { cs[x]++; rs[y]++; if (y < cf[x]) cf[x] = y; cl[x] = y; if (x < rf[y]) rf[y] = x; rl[y] = x; }
+  const line = (n, len, c, f, l) => groups([...Array(n).keys()].filter(i => l[i] - f[i] >= len * 0.6 && c[i] >= (l[i] - f[i]) * 0.3));
+  const gx = line(w, h, cs, cf, cl), gy = line(h, w, rs, rf, rl);
   if (gx.length < 2 || gy.length < 2) return null;
-  return { x0: mean(gx[0]), x1: mean(gx.at(-1)), y0: mean(gy[0]), y1: mean(gy.at(-1)), lw: gx[0].length };
+  // lw is the widest of the four edges: the mittens draw a 1 mm bottom edge but thinner dashed sides, and seam removal
+  // sized from the sides left a grey line where the rows meet.
+  const b = { x0: mean(gx[0]), x1: mean(gx.at(-1)), y0: mean(gy[0]), y1: mean(gy.at(-1)), lw: Math.max(gx[0].length, gx.at(-1).length, gy[0].length, gy.at(-1).length) };
+  return b.x1 - b.x0 >= w * 0.5 && b.y1 - b.y0 >= h * 0.5 ? b : null;
 }
 
 async function loadTiles(buf, dpi, pages, log) {
@@ -53,30 +63,58 @@ async function loadTiles(buf, dpi, pages, log) {
   return { tiles, W: Math.round(W), H: Math.round(H), lw: median(tiles.map(t => t.b.lw)), skipped };
 }
 
+// Each tile's border box is mapped exactly onto its W x H cell. Boxes differ by up to a millimetre (the mittens mix solid
+// and dashed edges), and copying them unscaled left a tile's own border line a few pixels inside the cell, where seam
+// removal missed it and the lines crossing it no longer met the next tile's. The resampling stays under 1%.
 function stitch(tiles, cols, W, H) {
   const rows = Math.ceil(tiles.length / cols), cw = cols * W + 1, ch = rows * H + 1;
-  const data = new Uint8Array(cw * ch).fill(255);
+  const data = new Uint8Array(cw * ch).fill(255), sx = new Int32Array(W + 1);
   tiles.forEach((t, k) => {
-    const r = Math.floor(k / cols), c = k % cols, xs = Math.round(t.b.x0), ys = Math.round(t.b.y0);
+    const r = Math.floor(k / cols), c = k % cols, kx = (t.b.x1 - t.b.x0) / W, ky = (t.b.y1 - t.b.y0) / H;
+    for (let x = 0; x <= W; x++) sx[x] = Math.round(t.b.x0 + x * kx);
     for (let y = 0; y <= H; y++) {
-      const sy = ys + y; if (sy >= t.img.h) break;
+      const sy = Math.round(t.b.y0 + y * ky); if (sy >= t.img.h) break;
       const so = sy * t.img.w, d = (r * H + y) * cw + c * W;
-      for (let x = 0; x <= W && xs + x < t.img.w; x++) { const v = t.img.data[so + xs + x]; if (v < data[d + x]) data[d + x] = v; }
+      for (let x = 0; x <= W && sx[x] < t.img.w; x++) { const v = t.img.data[so + sx[x]]; if (v < data[d + x]) data[d + x] = v; }
     }
   });
   return { data, w: cw, h: ch, rows };
 }
 
-function seamScore(tiles, cols, W, H) {
-  const cv = stitch(tiles, cols, W, H); const { data, w, h, rows } = cv;
-  let hit = 0, tot = 0;
-  const cmp = (a, b) => { const n = a.length, da = dilate1D(a, n, 1, 20, true), db = dilate1D(b, n, 1, 20, true);
-    for (let i = 0; i < n; i++) { tot += a[i] + b[i]; hit += (b[i] & da[i]) + (a[i] & db[i]); } };
-  for (let r = 1; r < rows; r++) { const y = r * H, a = new Uint8Array(w), b = new Uint8Array(w);
-    for (let x = 0; x < w; x++) { a[x] = data[(y - 14) * w + x] < 128; b[x] = data[(y + 14) * w + x] < 128; } cmp(a, b); }
-  for (let c = 1; c < cols; c++) { const x = c * W, a = new Uint8Array(h), b = new Uint8Array(h);
-    for (let y = 0; y < h; y++) { a[y] = data[y * w + x - 14] < 128; b[y] = data[y * w + x + 14] < 128; } cmp(a, b); }
-  return hit / Math.max(tot, 1);
+// How well two tiles join along one edge. A line crossing the seam leaves a short run of ink just inside each tile's
+// border at the same spot. Each tile is sampled against its own border box (box widths vary by a few pixels, so a shared
+// stitched grid puts one tile's dashed border inside the sample band). Matched crossings count +1, unmatched ones -0.5,
+// so a grid scores by how many real joins it makes; a ratio would reward two blank edges ("perfect", 0/0) over a real
+// seam with a few stray marks, which folded the one-row mitten strips into a wrong 3x2 grid. Runs longer than 5 mm are
+// lines parallel to the seam, and runs at the corners are the border box itself; neither says anything about the join.
+function crossings(t, edge, len, dpi) {
+  const mm = v => Math.round(v * dpi / 25.4), hw = (t.b.lw >> 1) + 3, band = mm(1), maxRun = mm(5), corner = mm(3);
+  const { data, w } = t.img, horiz = edge === "top" || edge === "bottom";
+  const at = edge === "right" ? t.b.x1 - hw - band : edge === "left" ? t.b.x0 + hw : edge === "bottom" ? t.b.y1 - hw - band : t.b.y0 + hw;
+  const o0 = Math.round(at), s0 = Math.round(horiz ? t.b.x0 : t.b.y0), p = new Uint8Array(len).fill(255);
+  for (let i = 0; i < len; i++) for (let k = 0; k <= band; k++) {
+    const x = horiz ? s0 + i : o0 + k, y = horiz ? o0 + k : s0 + i;
+    if (x < w && y < t.img.h && data[y * w + x] < 128) { p[i] = 0; break; }
+  }
+  return runs(p, len, 0).filter(([s, e]) => { const c = (s + e) / 2; return e - s <= maxRun && c > corner && c < len - corner; })
+    .map(([s, e]) => (s + e) / 2);
+}
+function joinScore(a, b, tol) {
+  const used = new Set(); let m = 0;
+  for (const c of a) { const j = b.findIndex((d, j) => !used.has(j) && Math.abs(d - c) <= tol); if (j >= 0) { used.add(j); m++; } }
+  return m - 0.5 * (a.length + b.length - 2 * m);
+}
+function seamScore(tiles, cols, W, H, dpi, cache) {
+  const tol = Math.round(dpi / 25.4), cr = (k, e, len) => {
+    const key = `${k}${e}`; if (!cache.has(key)) cache.set(key, crossings(tiles[k], e, len, dpi)); return cache.get(key); };
+  const pair = (k, j, dir) => { const key = `${k},${j},${dir}`; if (!cache.has(key)) cache.set(key, dir === "h"
+    ? joinScore(cr(k, "right", H), cr(j, "left", H), tol) : joinScore(cr(k, "bottom", W), cr(j, "top", W), tol)); return cache.get(key); };
+  let score = 0;
+  for (let k = 0; k < tiles.length; k++) {
+    if (k % cols < cols - 1 && k + 1 < tiles.length) score += pair(k, k + 1, "h");
+    if (k + cols < tiles.length) score += pair(k, k + cols, "v");
+  }
+  return score;
 }
 
 function runs(data, w, y) {
@@ -320,10 +358,14 @@ export async function tile(buf, opts = {}) {
   log(`${n} tiles, tile ${(W / dpi * 25.4).toFixed(1)}x${(H / dpi * 25.4).toFixed(1)}mm, skipped pages [${skipped.map(i => i + 1)}]`);
   let cols = opts.cols;
   if (!cols) {
-    let cands = [...Array(n).keys()].filter(c => c >= 2 && Math.ceil(n / c) > 1);
-    const exact = cands.filter(c => n % c === 0); if (exact.length) cands = exact;
-    const scores = Object.fromEntries(cands.map(c => [c, seamScore(tiles, c, W, H)]));
-    cols = +Object.keys(scores).reduce((a, b) => scores[a] >= scores[b] ? a : b);
+    // Every column count from 1 (one column) to n (one row) is a candidate: some patterns (e.g. the mittens) print one
+    // strip of pages per size, which a rows>1 restriction forced into a wrong 3x2 grid.
+    const inner = [...Array(Math.max(n - 2, 0)).keys()].map(c => c + 2), exact = inner.filter(c => n % c === 0);
+    const cands = [...new Set([1, ...(exact.length ? exact : inner), n])];
+    const cache = new Map(), scores = Object.fromEntries(cands.map(c => [c, seamScore(tiles, c, W, H, dpi, cache)]));
+    // Ties (e.g. pages that never join, all scoring 0) go to the squarest grid.
+    const sq = c => Math.abs(Math.log(c * W / (Math.ceil(n / c) * H)));
+    cols = cands.reduce((a, b) => scores[b] > scores[a] || (scores[b] === scores[a] && sq(b) < sq(a)) ? b : a);
     log("grid scores: " + JSON.stringify(Object.fromEntries(Object.entries(scores).map(([k, v]) => [k, +v.toFixed(3)]))));
   }
   log("Stitching tiles");
@@ -337,12 +379,35 @@ export async function tile(buf, opts = {}) {
   if (!keepSeams && pageMarks) { log("Removing page letters and numbers"); ({ clean, removed: marks } = removePageMarks(clean, cols, cv.rows, W, H, dpi)); }
   log("Finding pattern pieces");
   const { parts, f, sw, sh } = segment(clean, dpi);
+  // Text-only output (instruction pages, unsupported layouts such as edge-letter jigsaws) must not look like a success.
+  if (!parts.some(p => p.kind === "piece")) throw new Error("No pattern pieces found");
   const imgs = parts.map(p => ({ kind: p.kind, ...extract(clean, p.mask, f, sw, sh) }));
-  let [SW, SH] = paperPx(paper, dpi); const roll = SH == null;
-  const m = mm(margin), g = mm(gap);
-  if (roll) SH = imgs.reduce((s, i) => s + Math.max(i.w, i.h), 0) + 10 * g;
+  const m = mm(margin), g = mm(gap), fit = /^FIT$/i.test(paper);
+  let SW, SH, roll = false, place, count, fs = Math.round(dpi * 0.2);
   log(`Packing ${imgs.length} pieces`);
-  const { place, count } = pack(imgs.map(i => [i.w, i.h]), SW - 2 * m + g, SH - 2 * m + g, g, rotate);
+  if (fit) {
+    // Fit to contents: one sheet cropped to the packed pieces. Try widths from the narrowest workable one upward and keep the
+    // most compact result; portrait sheets are penalised a little since projector boards are landscape.
+    const dims = imgs.map(i => [i.w, i.h]), tall = Math.max(...dims.map(d => Math.max(...d)));
+    const lo = Math.max(...dims.map(([w, h]) => rotate ? Math.min(w, h) : w)), area = dims.reduce((s, [w, h]) => s + (w + g) * (h + g), 0);
+    const hi = Math.max(tall, Math.ceil(Math.sqrt(area) * 2.5)), step = Math.max(mm(10), (hi - lo) / 80), bigH = dims.reduce((s, d) => s + Math.max(...d) + g, 0) + 1;
+    let best = null;
+    for (let cw = lo; ; cw = Math.min(cw + step, hi)) {
+      const r = pack(dims, cw + g, bigH, g, rotate); let bw = 0, bh = 0;
+      r.place.forEach((p, i) => { bw = Math.max(bw, p.x + (p.r ? dims[i][1] : dims[i][0])); bh = Math.max(bh, p.y + (p.r ? dims[i][0] : dims[i][1])); });
+      const ar = bh / bw, score = bw * bh * (ar > 1 ? 1 + 0.25 * (ar - 1) : ar < 0.5 ? 1 + 0.25 * (0.5 / ar - 1) : 1);
+      if (!best || score < best.score) best = { score, place: r.place, count: r.count, bw, bh };
+      if (cw >= hi) break;
+    }
+    ({ place, count } = best);
+    // Footer: shrink the font (down to 0.1 in) to fit the contents' width, and widen the sheet if even that doesn't fit.
+    const chars = FOOT(1, 1).length * 0.62; fs = Math.max(Math.round(dpi * 0.1), Math.min(fs, Math.floor(best.bw / chars)));
+    SW = Math.max(best.bw, Math.ceil(chars * fs)) + 2 * m; SH = best.bh + g + fs * 2 + 2 * m;
+  } else {
+    [SW, SH] = paperPx(paper, dpi); roll = SH == null;
+    if (roll) SH = imgs.reduce((s, i) => s + Math.max(i.w, i.h), 0) + 10 * g;
+    ({ place, count } = pack(imgs.map(i => [i.w, i.h]), SW - 2 * m + g, SH - 2 * m + g, g, rotate));
+  }
   const sheets = [...Array(count)].map(() => ({ data: new Uint8Array(SW * SH).fill(255), w: SW, h: SH, used: 0 }));
   imgs.forEach((im, i) => {
     const p = place[i]; const img = p.r ? rot90(im) : im; const S = sheets[p.sheet]; const X = p.x + m, Y = p.y + m;
@@ -354,8 +419,7 @@ export async function tile(buf, opts = {}) {
   log("Writing PDF");
   const out = await PDFDocument.create(); const previews = [];
   for (const [si, S] of sheets.entries()) {
-    const fs = Math.round(dpi * 0.2);
-    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${S.w}" height="${fs * 2}"><text x="${m}" y="${fs * 1.2}" font-family="DejaVu Sans, Arial, sans-serif" font-size="${fs}" fill="#000">Sheet ${si + 1}/${count} - print at 100% / Actual Size. Verify the test square before cutting.</text></svg>`;
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${S.w}" height="${fs * 2}"><text x="${m}" y="${fs * 1.2}" font-family="DejaVu Sans, Arial, sans-serif" font-size="${fs}" fill="#000">${FOOT(si + 1, count)}</text></svg>`;
     const base = sharp(Buffer.from(S.data.buffer, S.data.byteOffset, S.w * S.h), { raw: { width: S.w, height: S.h, channels: 1 }, limitInputPixels: false });
     const png = await base.composite([{ input: Buffer.from(svg), top: S.h - m - fs * 2, left: 0 }]).toColourspace("b-w").png({ compressionLevel: 9 }).toBuffer();
     const wpt = S.w * 72 / dpi, hpt = S.h * 72 / dpi;
@@ -367,4 +431,98 @@ export async function tile(buf, opts = {}) {
     skippedPages: skipped.map(i => i + 1), pieces: imgs.filter(i => i.kind === "piece").length, infoBlocks: imgs.filter(i => i.kind === "info").length,
     rotated: place.filter(p => p.r).length, matchMarks: marks };
   return { pdf, previews, report };
+}
+
+// ---- Page and size inspection (powers the page picker and the size picker) ----
+
+const THUMB_DPI = 40, THUMB_W = 160;
+// Hairline borders anti-alias to mid grey at 40 dpi, so the thumbnail pass uses a lenient ink cut-off.
+const THUMB_DARK = 180;
+
+async function destPage(doc, dest) {
+  try {
+    if (typeof dest === "string") dest = await doc.getDestination(dest);
+    if (!Array.isArray(dest) || dest[0] == null) return null;
+    const i = typeof dest[0] === "object" ? await doc.getPageIndex(dest[0]) : dest[0];
+    return Number.isInteger(i) && i >= 0 && i < doc.numPages ? i : null;
+  } catch { return null; }
+}
+
+// Turn entries [{label, start}] (every bookmark/link in the document, in any order) into sections: each runs from its
+// start page to the page before the next entry of any kind (so "Copyright and licence" ends the last size), or to the
+// last page. `pick` are the entries that become sections. Single-page ones are front matter, not sizes.
+function toSections(all, pick, n) {
+  const starts = [...new Set(all.map(e => e.start))].sort((a, b) => a - b), seen = new Set(), out = [];
+  for (const e of [...pick].sort((a, b) => a.start - b.start)) {
+    if (seen.has(e.start)) continue; seen.add(e.start);
+    const next = starts.find(s => s > e.start) ?? n, pages = [...Array(next - e.start).keys()].map(k => e.start + k);
+    if (pages.length > 1) out.push({ label: e.label, pages });
+  }
+  return out;
+}
+
+const cleanLabel = t => t.replace(/\s+/g, " ").trim();
+const usable = e => e.label && !/^page\s*\d+$/i.test(e.label);
+
+async function outlineSections(doc) {
+  const ol = await doc.getOutline(); if (!ol?.length) return [];
+  const all = [], groupsOf = [];
+  const walk = async items => {
+    const g = [];
+    for (const it of items) {
+      const start = await destPage(doc, it.dest), e = { label: cleanLabel(it.title ?? ""), start };
+      if (start != null) { all.push(e); if (usable(e)) g.push(e); }
+      if (it.items?.length) await walk(it.items);
+    }
+    groupsOf.push(g);
+  };
+  await walk(ol);
+  // The bookmark level that holds the sizes is the one yielding the most multi-page sections; a parent like "Pattern pages"
+  // loses to its own children.
+  let best = [];
+  for (const g of groupsOf) { const s = toSections(all, g, doc.numPages); if (s.length > best.length) best = s; }
+  return best;
+}
+
+// No outline: designers sometimes print a clickable size index ("33 EU — p. 6") on the first pages.
+async function linkSections(doc) {
+  const all = [], byShape = new Map();
+  for (let p = 0; p < Math.min(doc.numPages, 6); p++) {
+    const page = await doc.getPage(p + 1), links = (await page.getAnnotations()).filter(a => a.subtype === "Link" && a.dest);
+    if (!links.length) continue;
+    const items = (await page.getTextContent()).items.filter(t => t.str.trim());
+    for (const a of links) {
+      const start = await destPage(doc, a.dest); if (start == null) continue;
+      const [x0, y0, x1, y1] = a.rect;
+      const text = items.filter(t => t.transform[4] < x1 && t.transform[4] + t.width > x0 && t.transform[5] < y1 && t.transform[5] + (t.height || 8) > y0)
+        .sort((a, b) => a.transform[4] - b.transform[4]).map(t => t.str).join(" ");
+      const e = { label: cleanLabel(text).replace(/\s*[—–-]+\s*p\.?\s*\d+\s*$/i, ""), start };
+      all.push(e);
+      // Index entries share a shape once numbers are blanked ("## EU"); links to other chapters don't.
+      if (usable(e)) { const k = e.label.replace(/\d+/g, "#"); (byShape.get(k) ?? byShape.set(k, []).get(k)).push(e); }
+    }
+    page.cleanup();
+  }
+  let best = [];
+  for (const g of byShape.values()) { const s = toSections(all, g, doc.numPages); if (s.length > best.length) best = s; }
+  return best;
+}
+
+export async function inspect(buf, { log = () => {} } = {}) {
+  const task = openPdf(buf);
+  try {
+    const doc = await task.promise, pages = [];
+    for (let i = 0; i < doc.numPages; i++) {
+      if (i % 10 === 0) log(`Reading page ${i + 1} of ${doc.numPages}`);
+      const page = await doc.getPage(i + 1), vp = page.getViewport({ scale: 1 });
+      const img = await render(page, THUMB_DPI);
+      const thumb = await sharp(Buffer.from(img.data.buffer, img.data.byteOffset, img.data.length), { raw: { width: img.w, height: img.h, channels: 1 } })
+        .resize({ width: THUMB_W }).toColourspace("b-w").png().toBuffer();
+      pages.push({ index: i, wMm: Math.round(vp.width / 72 * 254) / 10, hMm: Math.round(vp.height / 72 * 254) / 10, tile: !!borderBox(img, THUMB_DARK), thumb });
+    }
+    log("Looking for size sections");
+    let sections = await outlineSections(doc).catch(() => []);
+    if (sections.length < 2) sections = await linkSections(doc).catch(() => []);
+    return { pages, sections: sections.length >= 2 ? sections : [] };
+  } finally { await task.destroy(); }
 }

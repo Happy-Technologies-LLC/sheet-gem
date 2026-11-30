@@ -15,15 +15,23 @@ const tiler = (async () => {
 })();
 
 // Registered synchronously so the job message main.js posts right after fork() is never missed.
+// kind "inspect" reads page thumbnails + size sections; anything else is a tile job.
+const dataUrl = b => "data:image/png;base64," + Buffer.from(b).toString("base64");
 process.parentPort.on("message", async ({ data }) => {
   const send = m => process.parentPort.postMessage(m);
+  const log = text => send({ type: "log", text });
   try {
-    const { tile } = await tiler;
+    const { tile, inspect } = await tiler;
+    if (data.kind === "inspect") {
+      const { pages, sections } = await inspect(fs.readFileSync(data.file), { log });
+      send({ type: "inspected", pages: pages.map(p => ({ ...p, thumb: dataUrl(p.thumb) })), sections });
+      return;
+    }
     const { pdf, previews, report } = await tile(fs.readFileSync(data.file), {
-      ...data.opts, previewScale: 3, log: text => send({ type: "log", text }), // 100 dpi previews stay sharp when zoomed in
+      ...data.opts, previewScale: 3, log, // 100 dpi previews stay sharp when zoomed in
     });
     fs.writeFileSync(data.out, pdf);
-    send({ type: "done", report, pdfPath: data.out, previews: previews.map(p => "data:image/png;base64," + p.toString("base64")) });
+    send({ type: "done", report, pdfPath: data.out, previews: previews.map(dataUrl) });
   } catch (e) {
     send({ type: "error", message: e.message });
   }

@@ -42,7 +42,7 @@ export function useSheetZoom(sheetMm) {
     let pan = null;
     const onScrollbar = e => { const r = el.getBoundingClientRect(); return e.clientX - r.left >= el.clientWidth || e.clientY - r.top >= el.clientHeight; };
     const onDown = e => {
-      if ((e.button !== 0 && e.button !== 1) || onScrollbar(e)) return;
+      if ((e.button !== 0 && e.button !== 1) || onScrollbar(e) || e.target.closest?.(".pagegrid")) return; // the page picker needs real clicks
       pan = { id: e.pointerId, x: e.clientX, y: e.clientY };
       el.setPointerCapture(e.pointerId); el.classList.add("panning"); e.preventDefault();
     };

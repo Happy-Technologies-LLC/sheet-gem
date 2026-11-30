@@ -71,6 +71,7 @@ strong { font-weight: 600; }
 .pdims { font-size: 10px; opacity: .7; font-variant-numeric: tabular-nums; }
 .paper.on { background: var(--charcoal); border-color: var(--charcoal); color: var(--butter); }
 .paper.on .pdims { opacity: .85; }
+.paper.wide { grid-column: 1 / -1; }
 
 .fields { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 10px; }
 .num { display: grid; gap: 4px; font-size: 11px; font-weight: 400; }
@@ -78,6 +79,20 @@ strong { font-weight: 600; }
 .box input { width: 100%; border: 0; background: transparent; padding: 8px 0; outline: none; font-variant-numeric: tabular-nums; }
 .box:focus-within { border-color: var(--charcoal); box-shadow: 0 0 0 3px rgb(212 175 55 / .35); }
 .box em { font-style: normal; opacity: .6; font-size: 11px; }
+
+/* ---------- page picker (left panel) ---------- */
+.num + .num { margin-top: 10px; }
+.num select, .pages-input { width: 100%; background: var(--white); border: 1px solid var(--line); border-radius: 12px; padding: 8px 12px; outline: none; font-variant-numeric: tabular-nums; }
+.num select { cursor: pointer; }
+.num select:disabled { opacity: .5; cursor: not-allowed; }
+.num select:focus, .pages-input:focus { border-color: var(--charcoal); box-shadow: 0 0 0 3px rgb(212 175 55 / .35); }
+.pages-input.bad { border-color: var(--rose); }
+.field-hint { margin: 6px 0 0; font-size: 11px; color: var(--mat-ink); }
+.pagebtns { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
+.chip { background: var(--white); border: 1px solid var(--charcoal); border-radius: 999px; padding: 4px 12px; font-size: 11px; font-weight: 600; cursor: pointer; transition: background .2s; }
+.chip:hover:not(:disabled) { background: #FFF8D6; }
+.chip:disabled { opacity: .4; cursor: not-allowed; }
+.count { margin-left: auto; font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--rose); }
 
 .toggle { display: flex; align-items: center; gap: 12px; margin-top: 14px; cursor: pointer; font-size: 12px; }
 .toggle input { position: absolute; opacity: 0; }
@@ -164,6 +179,26 @@ strong { font-weight: 600; }
 .zoombar button:hover { background: var(--butter); }
 .zoombar .pct { min-width: 58px; font-variant-numeric: tabular-nums; }
 .zoombar .scale { padding: 0 10px 0 8px; font-size: 11px; color: var(--mat-ink); border-right: 1px solid var(--line); margin-right: 4px; white-space: nowrap; }
+.zoombar .seg { display: flex; gap: 2px; padding-right: 4px; margin-right: 4px; border-right: 1px solid var(--line); }
+.zoombar .seg:last-child { border: 0; margin: 0; padding: 0; }
+.zoombar .seg button { display: inline-flex; align-items: center; gap: 6px; }
+.zoombar .seg button[aria-pressed="true"] { background: var(--charcoal); color: var(--butter); }
+
+/* ---------- page grid on the mat ---------- */
+.pagepick { width: 100%; align-self: start; display: grid; gap: 14px; user-select: none; }
+.pagepick-hint { margin: 0; color: var(--mat-ink); font-size: 11px; text-align: center; }
+.pagegrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); gap: 14px 12px; align-items: start; padding-bottom: 56px; }
+.pg { display: grid; gap: 6px; justify-items: center; padding: 6px 6px 5px; cursor: pointer; background: transparent; border: 2px solid transparent; border-radius: 10px; transition: background .15s, border-color .15s; }
+.pg img { display: block; width: 100%; height: auto; background: var(--white); border-radius: 2px; box-shadow: 0 0 0 1px rgb(91 34 54 / .15), 0 6px 14px rgb(91 34 54 / .25); transition: opacity .15s, filter .15s; }
+.pg:hover { background: rgb(255 255 255 / .3); }
+.pgn { display: inline-flex; align-items: center; gap: 5px; padding: 0 9px; border-radius: 999px; font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--mat-ink); }
+.pg.notile img { opacity: .4; filter: grayscale(1); }
+.pg.notile .pgn { opacity: .6; }
+.pg.on { background: rgb(86 86 86 / .12); border-color: var(--charcoal); }
+.pg.on img { box-shadow: 0 0 0 2px var(--gold), 0 6px 14px rgb(91 34 54 / .3); }
+.pg.on .pgn { background: var(--charcoal); color: var(--butter); }
+.pg.on.notile img { opacity: .75; }
+.pg:focus-visible { outline: 2px solid var(--gold); outline-offset: 1px; }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
