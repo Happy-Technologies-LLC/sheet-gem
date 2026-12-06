@@ -4,7 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createCanvas } from "@napi-rs/canvas";
 import { PDFDocument, rgb } from "pdf-lib";
-import { borderBox, tile } from "../tiler/tiler.js";
+import { borderBox, labelGrid, tile } from "../tiler/tiler.js";
 
 const DPI = 150, mm = v => Math.round(v / 25.4 * DPI);
 const PW = mm(210), PH = mm(297);
@@ -101,4 +101,17 @@ test("detects a one-row strip and joins pieces across both seams", async () => {
   const { report } = await tile(Buffer.from(await doc.save()), { paper: "fit", dpi: DPI, log: () => {} });
   assert.deepEqual(report.grid, [1, 3]);
   assert.equal(report.pieces, 2);
+});
+
+// The Sienna blouse prints its 4x4 grid as 14 pages, A3 A4 B1..D4: A1 and A2 have nothing on them and are left out.
+test("page labels place tiles in a grid with left-out cells", () => {
+  const labels = ["A3", "A4", "B1", "B2", "B3", "B4", "C1", "C2", "C3", "C4", "D1", "D2", "D3", "D4"];
+  assert.deepEqual(labelGrid(labels), { rows: 4, cols: 4, cells: [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] });
+  assert.deepEqual(labelGrid(["B 2", "B-3", "C 2"]), { rows: 2, cols: 2, cells: [0, 1, 2] });
+});
+
+test("page labels are ignored unless every tile has its own", () => {
+  assert.equal(labelGrid(["A1", null, "A3"]), null);
+  assert.equal(labelGrid(["A1", "A1"]), null);
+  assert.equal(labelGrid(["A1", "D9"]), null); // 4x9 cells for 2 tiles: stray text, not a grid
 });
