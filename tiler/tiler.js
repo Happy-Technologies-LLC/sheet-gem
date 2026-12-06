@@ -56,7 +56,13 @@ async function loadTiles(buf, dpi, pages, log) {
   const doc = await task.promise;
   const idx = pages ?? [...Array(doc.numPages).keys()];
   const found = [];
-  for (const [k, i] of idx.entries()) { log(`Reading page ${k + 1} of ${idx.length}`); const img = await render(await doc.getPage(i + 1), dpi); const b = borderBox(img); if (b) found.push({ i, img, b }); else log(`page ${i + 1}: no tile border`); }
+  for (const [k, i] of idx.entries()) {
+    log(`Reading page ${k + 1} of ${idx.length}`);
+    const page = await doc.getPage(i + 1), img = await render(page, dpi), b = borderBox(img);
+    if (!b) { log(`page ${i + 1}: no tile border`); continue; }
+    const cells = new Set((await page.getTextContent()).items.map(t => t.str.trim()).filter(s => CELL_LABEL.test(s)));
+    found.push({ i, img, b, label: cells.size === 1 ? [...cells][0] : null });
+  }
   await task.destroy();
   if (!found.length) throw new Error("No tile border boxes found");
   const W = median(found.map(t => t.b.x1 - t.b.x0)), H = median(found.map(t => t.b.y1 - t.b.y0));
@@ -68,11 +74,11 @@ async function loadTiles(buf, dpi, pages, log) {
 // Each tile's border box is mapped exactly onto its W x H cell. Boxes differ by up to a millimetre (the mittens mix solid
 // and dashed edges), and copying them unscaled left a tile's own border line a few pixels inside the cell, where seam
 // removal missed it and the lines crossing it no longer met the next tile's. The resampling stays under 1%.
-function stitch(tiles, cols, W, H) {
-  const rows = Math.ceil(tiles.length / cols), cw = cols * W + 1, ch = rows * H + 1;
+function stitch(tiles, cells, cols, rows, W, H) {
+  const cw = cols * W + 1, ch = rows * H + 1;
   const data = new Uint8Array(cw * ch).fill(255), sx = new Int32Array(W + 1);
   tiles.forEach((t, k) => {
-    const r = Math.floor(k / cols), c = k % cols, kx = (t.b.x1 - t.b.x0) / W, ky = (t.b.y1 - t.b.y0) / H;
+    const r = Math.floor(cells[k] / cols), c = cells[k] % cols, kx = (t.b.x1 - t.b.x0) / W, ky = (t.b.y1 - t.b.y0) / H;
     for (let x = 0; x <= W; x++) sx[x] = Math.round(t.b.x0 + x * kx);
     for (let y = 0; y <= H; y++) {
       const sy = Math.round(t.b.y0 + y * ky); if (sy >= t.img.h) break;
@@ -117,6 +123,20 @@ function seamScore(tiles, cols, W, H, dpi, cache) {
     if (k + cols < tiles.length) score += pair(k, k + cols, "v");
   }
   return score;
+}
+
+// Many patterns print each tile's grid cell as text, a row letter and a column number ("A3", "B 1", "C-4"). When every
+// tile has one, and no two share it, they place the tiles exactly, including grids that leave out empty pages (the
+// Sienna blouse prints a 4x4 grid as 14 pages without A1 and A2), which no count of columns over the page order can.
+const CELL_LABEL = /^([A-Z])\s*-?\s*(\d{1,2})$/;
+export function labelGrid(labels) {
+  const at = labels.map(s => { const m = CELL_LABEL.exec(s ?? ""); return m && { r: m[1].charCodeAt(0) - 65, c: +m[2] }; });
+  if (!at.length || at.some(p => !p)) return null;
+  const r0 = Math.min(...at.map(p => p.r)), c0 = Math.min(...at.map(p => p.c));
+  const rows = Math.max(...at.map(p => p.r)) - r0 + 1, cols = Math.max(...at.map(p => p.c)) - c0 + 1;
+  const cells = at.map(p => (p.r - r0) * cols + p.c - c0);
+  if (new Set(cells).size !== cells.length || rows * cols > 2 * cells.length) return null;
+  return { rows, cols, cells };
 }
 
 function runs(data, w, y) {
@@ -358,8 +378,9 @@ export async function tile(buf, opts = {}) {
   const { tiles, W, H, lw, skipped } = await loadTiles(buf, dpi, opts.pages, log);
   const n = tiles.length;
   log(`${n} tiles, tile ${(W / dpi * 25.4).toFixed(1)}x${(H / dpi * 25.4).toFixed(1)}mm, skipped pages [${skipped.map(i => i + 1)}]`);
-  let cols = opts.cols;
-  if (!cols) {
+  let grid = opts.cols ? { cols: opts.cols, rows: Math.ceil(n / opts.cols), cells: [...Array(n).keys()] } : labelGrid(tiles.map(t => t.label));
+  if (grid && !opts.cols) log(`grid from page labels ${tiles[0].label}…${tiles[n - 1].label}`);
+  if (!grid) {
     // Every column count from 1 (one column) to n (one row) is a candidate: some patterns (e.g. the mittens) print one
     // strip of pages per size, which a rows>1 restriction forced into a wrong 3x2 grid.
     const inner = [...Array(Math.max(n - 2, 0)).keys()].map(c => c + 2), exact = inner.filter(c => n % c === 0);
@@ -367,12 +388,15 @@ export async function tile(buf, opts = {}) {
     const cache = new Map(), scores = Object.fromEntries(cands.map(c => [c, seamScore(tiles, c, W, H, dpi, cache)]));
     // Ties (e.g. pages that never join, all scoring 0) go to the squarest grid.
     const sq = c => Math.abs(Math.log(c * W / (Math.ceil(n / c) * H)));
-    cols = cands.reduce((a, b) => scores[b] > scores[a] || (scores[b] === scores[a] && sq(b) < sq(a)) ? b : a);
+    const cols = cands.reduce((a, b) => scores[b] > scores[a] || (scores[b] === scores[a] && sq(b) < sq(a)) ? b : a);
     log("grid scores: " + JSON.stringify(Object.fromEntries(Object.entries(scores).map(([k, v]) => [k, +v.toFixed(3)]))));
+    grid = { cols, rows: Math.ceil(n / cols), cells: [...Array(n).keys()] };
   }
+  const { cols } = grid;
   log("Stitching tiles");
-  const cv = stitch(tiles, cols, W, H); tiles.length = 0;
-  log(`grid ${cv.rows}x${cols}, assembled ${(cv.w / dpi * 25.4).toFixed(0)}x${(cv.h / dpi * 25.4).toFixed(0)}mm`);
+  const cv = stitch(tiles, grid.cells, cols, grid.rows, W, H); tiles.length = 0;
+  const blank = [...Array(grid.rows * cols).keys()].filter(p => !grid.cells.includes(p));
+  log(`grid ${cv.rows}x${cols}${blank.length ? `, blank cells [${blank}]` : ""}, assembled ${(cv.w / dpi * 25.4).toFixed(0)}x${(cv.h / dpi * 25.4).toFixed(0)}mm`);
   log(keepSeams ? "Cleaning page numbers" : "Removing tile seams");
   let clean;
   if (keepSeams) { clean = { data: cv.data, w: cv.w, h: cv.h }; whitenPaper(clean.data, clean.w, clean.h, dpi); }
