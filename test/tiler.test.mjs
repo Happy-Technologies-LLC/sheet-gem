@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createCanvas } from "@napi-rs/canvas";
-import { PDFDocument, rgb } from "pdf-lib";
+import { PDFDocument, rgb } from "@cantoo/pdf-lib";
 import { borderBox, labelGrid, tile } from "../tiler/tiler.js";
 
 const DPI = 150, mm = v => Math.round(v / 25.4 * DPI);

@@ -4,7 +4,7 @@
 // (the squarest tie-break and the score of the empty top/bottom seam, 0, beat a negative side-by-side score).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { PDFDocument, rgb } from "pdf-lib";
+import { PDFDocument, rgb } from "@cantoo/pdf-lib";
 import { tile } from "../tiler/tiler.js";
 
 const DPI = 150, pt = v => v / 25.4 * 72, k = rgb(0, 0, 0);
