@@ -6,6 +6,7 @@ import { createCanvas } from "@napi-rs/canvas";
 import sharp from "sharp";
 import { INK, dilate, dilate1D, erode, label, fillHoles, transpose, rot90 } from "./image.js";
 import { pack } from "./pack.js";
+import { labeledPieces } from "./labeled.js";
 
 export const PAPERS = { A0: [841, 1189], A1: [594, 841], A2: [420, 594], A3: [297, 420], "ARCH-E": [914, 1219], "ARCH-D": [610, 914] };
 const FOOT = (i, n) => `Sheet ${i}/${n} - print at 100% / Actual Size. Verify the test square before cutting.`;
@@ -103,17 +104,21 @@ function stitch(tiles, cells, cols, rows, W, H) {
 // A row of stitch holes running along the seam inside the band crosses it every few millimetres at an even spacing.
 // It fixes nothing but its phase, and another size's row, a little wider spaced, matched it over several holes (the
 // 2+2 mittens joined M to L that way), so three or more evenly spaced crossings share a `row` number and joinScore
-// counts the row once.
+// counts the row once. A slanted line's position is carried from the band's middle out to the border line along its
+// drift: the two sides sample it about 2 mm apart, and a steep fringe edge moves 3-4 mm along the seam over that gap.
 function crossings(t, edge, len, dpi) {
   const mm = v => Math.round(v * dpi / 25.4), hw = (t.b.lw >> 1) + 3, band = mm(1), maxRun = mm(5), corner = mm(3);
-  const { data, w } = t.img, horiz = edge === "top" || edge === "bottom";
+  const { data, w } = t.img, horiz = edge === "top" || edge === "bottom", far = edge === "right" || edge === "bottom";
   const at = edge === "right" ? t.b.x1 - hw - band : edge === "left" ? t.b.x0 + hw : edge === "bottom" ? t.b.y1 - hw - band : t.b.y0 + hw;
   const o0 = Math.round(at), s0 = Math.round(horiz ? t.b.x0 : t.b.y0), p = new Uint8Array(len).fill(255);
   const ink = (i, k) => { const x = horiz ? s0 + i : o0 + k, y = horiz ? o0 + k : s0 + i; return x < w && y < t.img.h && data[y * w + x] < 128; };
   for (let i = 0; i < len; i++) for (let k = 0; k <= band; k++) if (ink(i, k)) { p[i] = 0; break; }
   const mid = (s, e, k) => { let sum = 0, c = 0; for (let i = s; i <= e; i++) if (ink(i, k)) { sum += i; c++; } return c ? sum / c : null; };
   return runs(p, len, 0).filter(([s, e]) => { const c = (s + e) / 2; return e - s <= maxRun && c > corner && c < len - corner; })
-    .map(([s, e]) => { const a = mid(s, e, 0), b = mid(s, e, band); return { c: (s + e) / 2, d: a == null || b == null ? 0 : b - a }; })
+    .map(([s, e]) => {
+      const a = mid(s, e, 0), b = mid(s, e, band), d = a == null || b == null ? 0 : b - a;
+      return { c: (s + e) / 2 + (far ? 1 : -1) * d * (band / 2 + hw) / band, r: (s + e) / 2, d };
+    })
     .map((x, i, l) => (evenRow(l, i, mm(6)) ? { ...x, row: 1 } : x))
     .map((x, i, l) => { if (x.row) x.row = i && l[i - 1].row && x.c - l[i - 1].c <= mm(6) ? l[i - 1].row : i + 1; return x; });
 }
@@ -130,19 +135,23 @@ function evenRow(l, i, maxGap) {
 // the nearest one across the seam, and a match loses up to a quarter point with its offset, so of two seams with the same
 // count the closer one wins (the left and right insoles cross a seam within a millimetre of each other). m is the count.
 // A stitch-hole row is one item: matched once against a row across the seam, unmatched once if none of its holes match.
+// Positions carried out to the border (c) are compared only for two crossings of the same slope; otherwise the drift is
+// not one straight line (a chevron arm, a fringe tooth) and the band-middle positions (r) are compared instead.
 function joinScore(a, b, tol) {
-  const used = new Set(), near = (p, q) => Math.abs(p.c - q.c) <= tol;
+  const slope = (p, q) => Math.abs(p.d - q.d) <= Math.max(4, Math.abs(p.d + q.d) / 4);
+  const dist = (p, q) => (slope(p, q) ? Math.abs(p.c - q.c) : Math.abs(p.r - q.r));
+  const used = new Set(), near = (p, q) => dist(p, q) <= tol;
   const flips = (p, q) => p.d * q.d < 0 && Math.abs(p.d) >= 2 && Math.abs(q.d) >= 2;
   const item = (x, i) => x.row ?? -1 - i, items = l => new Set(l.map(item)).size;
   const hitA = new Set(), hitB = new Set(), rowPairs = new Set();
   let m = 0, off = 0, mirrored = 0;
   a.forEach((p, i) => {
     let j = -1;
-    b.forEach((q, k) => { if (!used.has(k) && near(p, q) && !flips(p, q) && (j < 0 || Math.abs(q.c - p.c) < Math.abs(b[j].c - p.c))) j = k; });
+    b.forEach((q, k) => { if (!used.has(k) && near(p, q) && !flips(p, q) && (j < 0 || dist(p, q) < dist(p, b[j]))) j = k; });
     if (j < 0) { if (b.some(q => near(p, q) && flips(p, q))) mirrored++; return; }
     const q = b[j], pair = `${p.row},${q.row}`; used.add(j); hitA.add(item(p, i)); hitB.add(item(q, j));
     if (p.row && q.row) { if (rowPairs.has(pair)) return; rowPairs.add(pair); }
-    m++; off += Math.abs(q.c - p.c) / tol;
+    m++; off += dist(p, q) / tol;
   });
   if (mirrored >= 2) return { score: -(items(a) + items(b)) / 2, m: 0 };
   return { score: m - 0.25 * off - 0.5 * (items(a) - hitA.size + items(b) - hitB.size), m };
@@ -488,7 +497,9 @@ export function paperPx(spec, dpi) {
 export async function tile(buf, opts = {}) {
   const { paper = "A0", dpi = 300, previewScale = 10, margin = 10, gap = 10, keepSeams = false, rotate = true, boldLines: bold = true,
     removePageMarks: pageMarks = false, log = () => {} } = opts;
-  const mm = v => Math.round(v / 25.4 * dpi);
+  // Patterns whose pages carry paired join letters instead of tile frames are assembled from those letters.
+  const joined = opts.cols ? null : await labeledPieces(buf, { dpi, pages: opts.pages, log, host: { openPdf, render, whitenPaper } });
+  if (joined) return output(joined.imgs, { dpi, paper, previewScale, margin, gap, rotate, bold, log }, { tiles: joined.tiles, grid: null, skipped: joined.skipped, marks: joined.marks });
   const { tiles, W, H, lw, skipped } = await loadTiles(buf, dpi, opts.pages, log);
   const n = tiles.length;
   log(`${n} tiles, tile ${(W / dpi * 25.4).toFixed(1)}x${(H / dpi * 25.4).toFixed(1)}mm, skipped pages [${skipped.map(i => i + 1)}]`);
@@ -504,11 +515,19 @@ export async function tile(buf, opts = {}) {
     // weak joins (noisy seams scoring below zero) are usually real, and assembly leaves those apart, splitting pieces.
     // When no column count keeps them all (a cover page, pages run down the columns), the assembled layout is used.
     // Whole grids (n a multiple of the column count) come first, as before; others only when they alone keep the links.
-    const keeps = c => asm.links.every(([a, b, dr, dc]) => b - a === dr * c + dc && (dc === 0 || a % c < c - 1));
-    let cands = [...new Set([1, ...(exact.length ? exact : inner), n])].filter(keeps);
-    if (!cands.length) cands = inner.filter(keeps);
+    // A leading cover page (o = 1) shifts every page after it; the cover then goes after the last page.
+    const keeps = (c, o = 0) => asm.links.every(([a, b, dr, dc]) => a >= o && b - a === dr * c + dc && (dc === 0 || (a - o) % c < c - 1));
+    let cands = [...new Set([1, ...(exact.length ? exact : inner), n])].filter(c => keeps(c));
+    if (!cands.length) cands = inner.filter(c => keeps(c));
     log(`assembled from seams: ${asm.groups} group(s), ${asm.links.length} link(s)`);
-    if (!cands.length) grid = asm;
+    const covered = cands.length ? [] : inner.filter(c => keeps(c, 1));
+    if (covered.length) {
+      const cells = order.map(k => (k ? k - 1 : n - 1));
+      const scores = Object.fromEntries(covered.map(c => [c, gridScore(S, cells, c)]));
+      const cols = covered.reduce((a, b) => (scores[b] > scores[a] ? b : a));
+      log(`cover page first, grid scores: ${JSON.stringify(scores)}`);
+      grid = { cols, rows: Math.ceil(n / cols), cells };
+    } else if (!cands.length) grid = asm;
     else {
       const scores = Object.fromEntries(cands.map(c => [c, gridScore(S, order, c)]));
       // Ties (e.g. pages that never join, all scoring 0) go to the squarest grid.
@@ -534,6 +553,12 @@ export async function tile(buf, opts = {}) {
   // Text-only output (instruction pages, unsupported layouts such as edge-letter jigsaws) must not look like a success.
   if (!parts.some(p => p.kind === "piece")) throw new Error("No pattern pieces found");
   const imgs = parts.map(p => ({ kind: p.kind, ...extract(clean, p.mask, f, sw, sh) }));
+  return output(imgs, { dpi, paper, previewScale, margin, gap, rotate, bold, log }, { tiles: n, grid: [cv.rows, cols], skipped, marks });
+}
+
+// Packs the pieces onto sheets and writes the PDF and previews.
+async function output(imgs, { dpi, paper, previewScale, margin, gap, rotate, bold, log }, { tiles, grid, skipped, marks }) {
+  const mm = v => Math.round(v / 25.4 * dpi);
   const m = mm(margin), g = mm(gap), fit = /^FIT$/i.test(paper);
   let SW, SH, roll = false, place, count, fs = Math.round(dpi * 0.2);
   log(`Packing ${imgs.length} pieces`);
@@ -579,7 +604,7 @@ export async function tile(buf, opts = {}) {
     previews.push(await sharp(png, { limitInputPixels: false }).resize(Math.round(S.w / previewScale)).png().toBuffer());
   }
   const pdf = await out.save();
-  const report = { sheets: count, paperMm: [Math.round(SW / dpi * 25.4), Math.round(sheets[0].h / dpi * 25.4)], grid: [cv.rows, cols], tiles: n,
+  const report = { sheets: count, paperMm: [Math.round(SW / dpi * 25.4), Math.round(sheets[0].h / dpi * 25.4)], grid, tiles,
     skippedPages: skipped.map(i => i + 1), pieces: imgs.filter(i => i.kind === "piece").length, infoBlocks: imgs.filter(i => i.kind === "info").length,
     rotated: place.filter(p => p.r).length, matchMarks: marks };
   return { pdf, previews, report };
