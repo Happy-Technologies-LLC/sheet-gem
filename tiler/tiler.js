@@ -95,34 +95,148 @@ function stitch(tiles, cells, cols, rows, W, H) {
 // so a grid scores by how many real joins it makes; a ratio would reward two blank edges ("perfect", 0/0) over a real
 // seam with a few stray marks, which folded the one-row mitten strips into a wrong 3x2 grid. Runs longer than 5 mm are
 // lines parallel to the seam, and runs at the corners are the border box itself; neither says anything about the join.
+// Each crossing is { c: position along the edge, d: how far the line drifts along the edge across the band }. The band
+// runs in +x (or +y) on every edge, so a straight line drifts the same way on both sides of its seam. A mirrored page
+// (the left shoe beside the right one) repeats its twin's right-edge crossings on its own left edge, but every slanted
+// line drifts the opposite way. A real seam never reflects a line, so two such reflections rule the pair out entirely:
+// the mirror twin otherwise shares more crossings than the true neighbour (all its square-on lines match too).
+// A row of stitch holes running along the seam inside the band crosses it every few millimetres at an even spacing.
+// It fixes nothing but its phase, and another size's row, a little wider spaced, matched it over several holes (the
+// 2+2 mittens joined M to L that way), so three or more evenly spaced crossings share a `row` number and joinScore
+// counts the row once.
 function crossings(t, edge, len, dpi) {
   const mm = v => Math.round(v * dpi / 25.4), hw = (t.b.lw >> 1) + 3, band = mm(1), maxRun = mm(5), corner = mm(3);
   const { data, w } = t.img, horiz = edge === "top" || edge === "bottom";
   const at = edge === "right" ? t.b.x1 - hw - band : edge === "left" ? t.b.x0 + hw : edge === "bottom" ? t.b.y1 - hw - band : t.b.y0 + hw;
   const o0 = Math.round(at), s0 = Math.round(horiz ? t.b.x0 : t.b.y0), p = new Uint8Array(len).fill(255);
-  for (let i = 0; i < len; i++) for (let k = 0; k <= band; k++) {
-    const x = horiz ? s0 + i : o0 + k, y = horiz ? o0 + k : s0 + i;
-    if (x < w && y < t.img.h && data[y * w + x] < 128) { p[i] = 0; break; }
-  }
+  const ink = (i, k) => { const x = horiz ? s0 + i : o0 + k, y = horiz ? o0 + k : s0 + i; return x < w && y < t.img.h && data[y * w + x] < 128; };
+  for (let i = 0; i < len; i++) for (let k = 0; k <= band; k++) if (ink(i, k)) { p[i] = 0; break; }
+  const mid = (s, e, k) => { let sum = 0, c = 0; for (let i = s; i <= e; i++) if (ink(i, k)) { sum += i; c++; } return c ? sum / c : null; };
   return runs(p, len, 0).filter(([s, e]) => { const c = (s + e) / 2; return e - s <= maxRun && c > corner && c < len - corner; })
-    .map(([s, e]) => (s + e) / 2);
+    .map(([s, e]) => { const a = mid(s, e, 0), b = mid(s, e, band); return { c: (s + e) / 2, d: a == null || b == null ? 0 : b - a }; })
+    .map((x, i, l) => (evenRow(l, i, mm(6)) ? { ...x, row: 1 } : x))
+    .map((x, i, l) => { if (x.row) x.row = i && l[i - 1].row && x.c - l[i - 1].c <= mm(6) ? l[i - 1].row : i + 1; return x; });
 }
+// Whether crossing i belongs to a run of three or more along the edge with near-equal gaps (within 15%) under maxGap.
+function evenRow(l, i, maxGap) {
+  const gap = (j, k) => l[k].c - l[j].c, even = (j, k) => {
+    if (j < 0 || k + 1 >= l.length) return false;
+    const g = gap(j, j + 1), h = gap(k, k + 1);
+    return g <= maxGap && h <= maxGap && Math.abs(g - h) <= 0.15 * Math.min(g, h);
+  };
+  return even(i - 2, i - 1) || even(i - 1, i) || even(i, i + 1);
+}
+// Drift under 2 px is a line square to the seam (or anti-aliasing noise) and matches either way. Each crossing matches
+// the nearest one across the seam, and a match loses up to a quarter point with its offset, so of two seams with the same
+// count the closer one wins (the left and right insoles cross a seam within a millimetre of each other). m is the count.
+// A stitch-hole row is one item: matched once against a row across the seam, unmatched once if none of its holes match.
 function joinScore(a, b, tol) {
-  const used = new Set(); let m = 0;
-  for (const c of a) { const j = b.findIndex((d, j) => !used.has(j) && Math.abs(d - c) <= tol); if (j >= 0) { used.add(j); m++; } }
-  return m - 0.5 * (a.length + b.length - 2 * m);
+  const used = new Set(), near = (p, q) => Math.abs(p.c - q.c) <= tol;
+  const flips = (p, q) => p.d * q.d < 0 && Math.abs(p.d) >= 2 && Math.abs(q.d) >= 2;
+  const item = (x, i) => x.row ?? -1 - i, items = l => new Set(l.map(item)).size;
+  const hitA = new Set(), hitB = new Set(), rowPairs = new Set();
+  let m = 0, off = 0, mirrored = 0;
+  a.forEach((p, i) => {
+    let j = -1;
+    b.forEach((q, k) => { if (!used.has(k) && near(p, q) && !flips(p, q) && (j < 0 || Math.abs(q.c - p.c) < Math.abs(b[j].c - p.c))) j = k; });
+    if (j < 0) { if (b.some(q => near(p, q) && flips(p, q))) mirrored++; return; }
+    const q = b[j], pair = `${p.row},${q.row}`; used.add(j); hitA.add(item(p, i)); hitB.add(item(q, j));
+    if (p.row && q.row) { if (rowPairs.has(pair)) return; rowPairs.add(pair); }
+    m++; off += Math.abs(q.c - p.c) / tol;
+  });
+  if (mirrored >= 2) return { score: -(items(a) + items(b)) / 2, m: 0 };
+  return { score: m - 0.25 * off - 0.5 * (items(a) - hitA.size + items(b) - hitB.size), m };
 }
-function seamScore(tiles, cols, W, H, dpi, cache) {
-  const tol = Math.round(dpi / 25.4), cr = (k, e, len) => {
-    const key = `${k}${e}`; if (!cache.has(key)) cache.set(key, crossings(tiles[k], e, len, dpi)); return cache.get(key); };
-  const pair = (k, j, dir) => { const key = `${k},${j},${dir}`; if (!cache.has(key)) cache.set(key, dir === "h"
-    ? joinScore(cr(k, "right", H), cr(j, "left", H), tol) : joinScore(cr(k, "bottom", W), cr(j, "top", W), tol)); return cache.get(key); };
-  let score = 0;
-  for (let k = 0; k < tiles.length; k++) {
-    if (k % cols < cols - 1 && k + 1 < tiles.length) score += pair(k, k + 1, "h");
-    if (k + cols < tiles.length) score += pair(k, k + cols, "v");
+// Which 3 mm cells of a tile's inside hold ink.
+function inkCells(t, dpi) {
+  const cell = Math.round(3 * dpi / 25.4), pad = Math.round(2 * dpi / 25.4), { x0, y0, x1, y1 } = t.b, { data, w } = t.img;
+  const gw = Math.floor((x1 - x0) / cell), gh = Math.floor((y1 - y0) / cell), g = new Uint8Array(gw * gh);
+  for (let y = Math.round(y0 + pad); y < y1 - pad; y++) for (let x = Math.round(x0 + pad); x < x1 - pad; x++) {
+    if (data[y * w + x] >= 128) continue;
+    const cx = Math.floor((x - x0) / cell), cy = Math.floor((y - y0) / cell); if (cx < gw && cy < gh) g[cy * gw + cx] = 1;
   }
+  return { g, gw, gh };
+}
+// Overlap of tile a's ink with tile b's flipped left-right (horiz) or top-bottom. The moccasins print the left shoe as a
+// mirror copy of the right one, page for page: twins overlap 0.8-0.9, any other two pages under 0.3.
+function mirrorOverlap(A, B, horiz) {
+  const gw = Math.min(A.gw, B.gw), gh = Math.min(A.gh, B.gh); let i = 0, u = 0;
+  for (let y = 0; y < gh; y++) for (let x = 0; x < gw; x++) {
+    const p = A.g[y * A.gw + x], q = horiz ? B.g[y * B.gw + B.gw - 1 - x] : B.g[(B.gh - 1 - y) * B.gw + x]; i += p & q; u += p | q;
+  }
+  return u ? i / u : 0;
+}
+// Join scores for every ordered pair of tiles: h[a][b] with b right of a, v[a][b] with b below a; hm and vm count the
+// matched crossings. th and tv flag mirror twins across a vertical or horizontal axis.
+function pairScores(tiles, W, H, dpi) {
+  const tol = Math.round(dpi / 25.4), n = tiles.length;
+  const e = tiles.map(t => Object.fromEntries(["left", "right", "top", "bottom"].map(s => [s, crossings(t, s, s === "left" || s === "right" ? H : W, dpi)])));
+  const ink = tiles.map(t => inkCells(t, dpi));
+  const h = [], v = [], hm = [], vm = [], th = [], tv = [];
+  for (let a = 0; a < n; a++) {
+    h.push([]); v.push([]); hm.push([]); vm.push([]); th.push([]); tv.push([]);
+    for (let b = 0; b < n; b++) {
+      const sh = a === b ? { score: 0, m: 0 } : joinScore(e[a].right, e[b].left, tol), sv = a === b ? { score: 0, m: 0 } : joinScore(e[a].bottom, e[b].top, tol);
+      h[a].push(sh.score); v[a].push(sv.score); hm[a].push(sh.m); vm[a].push(sv.m);
+      th[a].push(a !== b && mirrorOverlap(ink[a], ink[b], true) >= 0.6); tv[a].push(a !== b && mirrorOverlap(ink[a], ink[b], false) >= 0.6);
+    }
+  }
+  return { h, v, hm, vm, th, tv };
+}
+// Total join score of tile k sitting in cell cells[k] of a cols-wide grid.
+function gridScore({ h, v }, cells, cols) {
+  const at = new Map(cells.map((p, k) => [p, k])); let score = 0;
+  cells.forEach((p, k) => {
+    if (p % cols < cols - 1 && at.has(p + 1)) score += h[k][at.get(p + 1)];
+    if (at.has(p + cols)) score += v[k][at.get(p + cols)];
+  });
   return score;
+}
+
+// Designers don't always print the tiles row by row. The moccasins put a cover page before each size's tiles, and some
+// sizes run one shoe's pages down the columns and the other shoe's along the rows, so no column count over the page order
+// joins them. Assembly ignores page order. Their seams are noisy (stitch holes and angled lines leave crossings on one
+// side only), so a true join can score below zero; what marks it is being each side's clear best: a link needs at least
+// two matched crossings and a score above every other tile's on both edges. Links merge groups of tiles strongest first,
+// at the offset they imply, unless that puts two tiles in one cell. A page beside its own mirror twin joins perfectly on
+// the mirror axis (every line meets its reflection), so the moccasins' left-shoe pages outscore the true neighbours of the
+// right-shoe ones. Twin pairs neither compete with other pairs for a link nor link before every other pair has; a piece
+// that really is symmetric about a seam still joins then. The groups (a cover page is a group of one) are then
+// laid out in page order, shelf by shelf, on a grid as wide as the widest group and at least the square root of the count.
+function assemble(S, n) {
+  const pos = [...Array(n)].map(() => [0, 0]), group = [...Array(n).keys()], members = group.map(k => [k]), links = [];
+  // A twin link (all = true) has to beat every pair; any other link only the pairs that are not twins.
+  const best = (M, T, a, b, all) => {
+    for (let k = 0; k < n; k++) if (k !== a && k !== b && ((M[a][k] >= M[a][b] && (all || !T[a][k])) || (M[k][b] >= M[a][b] && (all || !T[k][b])))) return false;
+    return true;
+  };
+  const tiers = [[], []];
+  for (let a = 0; a < n; a++) for (let b = 0; b < n; b++) if (a !== b) {
+    if (S.hm[a][b] >= 2 && best(S.h, S.th, a, b, S.th[a][b])) tiers[+S.th[a][b]].push([S.h[a][b], a, b, 0, 1]);
+    if (S.vm[a][b] >= 2 && best(S.v, S.tv, a, b, S.tv[a][b])) tiers[+S.tv[a][b]].push([S.v[a][b], a, b, 1, 0]);
+  }
+  for (const t of tiers) links.push(...t.sort((x, y) => y[0] - x[0]));
+  const used = [];
+  for (const [, a, b, dr, dc] of links) {
+    const A = group[a], B = group[b]; if (A === B) continue;
+    const or = pos[a][0] + dr - pos[b][0], oc = pos[a][1] + dc - pos[b][1];
+    const taken = new Set(members[A].map(k => `${pos[k][0]},${pos[k][1]}`));
+    if (members[B].some(k => taken.has(`${pos[k][0] + or},${pos[k][1] + oc}`))) continue;
+    for (const k of members[B]) { pos[k] = [pos[k][0] + or, pos[k][1] + oc]; group[k] = A; }
+    members[A].push(...members[B]); members[B] = []; used.push([a, b, dr, dc]);
+  }
+  const blocks = members.filter(m => m.length).map(m => {
+    const r0 = Math.min(...m.map(k => pos[k][0])), c0 = Math.min(...m.map(k => pos[k][1]));
+    return { m, r0, c0, w: Math.max(...m.map(k => pos[k][1])) - c0 + 1, h: Math.max(...m.map(k => pos[k][0])) - r0 + 1 };
+  }).sort((x, y) => Math.min(...x.m) - Math.min(...y.m));
+  const cols = Math.max(Math.ceil(Math.sqrt(n)), ...blocks.map(b => b.w)), cells = new Array(n);
+  let x = 0, y = 0, shelf = 0;
+  for (const b of blocks) {
+    if (x + b.w > cols) { y += shelf; x = 0; shelf = 0; }
+    for (const k of b.m) cells[k] = (y + pos[k][0] - b.r0) * cols + x + pos[k][1] - b.c0;
+    x += b.w; shelf = Math.max(shelf, b.h);
+  }
+  return { cols, rows: y + shelf, cells, groups: blocks.length, links: used };
 }
 
 // Many patterns print each tile's grid cell as text, a row letter and a column number ("A3", "B 1", "C-4"). When every
@@ -383,14 +497,26 @@ export async function tile(buf, opts = {}) {
   if (!grid) {
     // Every column count from 1 (one column) to n (one row) is a candidate: some patterns (e.g. the mittens) print one
     // strip of pages per size, which a rows>1 restriction forced into a wrong 3x2 grid.
+    const S = pairScores(tiles, W, H, dpi), order = [...Array(n).keys()];
     const inner = [...Array(Math.max(n - 2, 0)).keys()].map(c => c + 2), exact = inner.filter(c => n % c === 0);
-    const cands = [...new Set([1, ...(exact.length ? exact : inner), n])];
-    const cache = new Map(), scores = Object.fromEntries(cands.map(c => [c, seamScore(tiles, c, W, H, dpi, cache)]));
-    // Ties (e.g. pages that never join, all scoring 0) go to the squarest grid.
-    const sq = c => Math.abs(Math.log(c * W / (Math.ceil(n / c) * H)));
-    const cols = cands.reduce((a, b) => scores[b] > scores[a] || (scores[b] === scores[a] && sq(b) < sq(a)) ? b : a);
-    log("grid scores: " + JSON.stringify(Object.fromEntries(Object.entries(scores).map(([k, v]) => [k, +v.toFixed(3)]))));
-    grid = { cols, rows: Math.ceil(n / cols), cells: [...Array(n).keys()] };
+    const asm = assemble(S, n);
+    // The seam links are the joins assembly is sure of. A page-order grid that keeps every one of them is preferred: its
+    // weak joins (noisy seams scoring below zero) are usually real, and assembly leaves those apart, splitting pieces.
+    // When no column count keeps them all (a cover page, pages run down the columns), the assembled layout is used.
+    // Whole grids (n a multiple of the column count) come first, as before; others only when they alone keep the links.
+    const keeps = c => asm.links.every(([a, b, dr, dc]) => b - a === dr * c + dc && (dc === 0 || a % c < c - 1));
+    let cands = [...new Set([1, ...(exact.length ? exact : inner), n])].filter(keeps);
+    if (!cands.length) cands = inner.filter(keeps);
+    log(`assembled from seams: ${asm.groups} group(s), ${asm.links.length} link(s)`);
+    if (!cands.length) grid = asm;
+    else {
+      const scores = Object.fromEntries(cands.map(c => [c, gridScore(S, order, c)]));
+      // Ties (e.g. pages that never join, all scoring 0) go to the squarest grid.
+      const sq = c => Math.abs(Math.log(c * W / (Math.ceil(n / c) * H)));
+      const cols = cands.reduce((a, b) => scores[b] > scores[a] || (scores[b] === scores[a] && sq(b) < sq(a)) ? b : a);
+      log("grid scores: " + JSON.stringify(Object.fromEntries(Object.entries(scores).map(([k, v]) => [k, +v.toFixed(3)]))));
+      grid = { cols, rows: Math.ceil(n / cols), cells: order };
+    }
   }
   const { cols } = grid;
   log("Stitching tiles");

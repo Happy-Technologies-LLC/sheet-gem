@@ -103,6 +103,29 @@ test("detects a one-row strip and joins pieces across both seams", async () => {
   assert.equal(report.pieces, 2);
 });
 
+// The moccasins print each size as a cover page (size text, nothing touching the frame) followed by the tiles, and some
+// sizes run a shoe's 2x2 tiles down the columns. No column count over that page order joins them; assembling the tiles by
+// their seams does.
+test("a cover page and column-by-column page order still join the pieces", async () => {
+  const doc = await PDFDocument.create(), pt = v => v / 25.4 * 72, k = rgb(0, 0, 0);
+  const line = (p, x0, y0, x1, y1) => p.drawLine({ start: { x: pt(x0), y: pt(y0) }, end: { x: pt(x1), y: pt(y1) }, thickness: 1, color: k });
+  const [cover, tl, bl, tr, br] = [...Array(5)].map(() => {
+    const p = doc.addPage([pt(160), pt(160)]);
+    p.drawRectangle({ x: pt(5), y: pt(5), width: pt(150), height: pt(150), borderWidth: 0.6, borderColor: k, borderDashArray: [8, 5] });
+    return p;
+  });
+  cover.drawRectangle({ x: pt(50), y: pt(60), width: pt(60), height: pt(40), borderWidth: 1, borderColor: k });
+  // A 150x150 mm square centred on the four-page corner, a quarter on each page, with a seam line 10 mm inside it, so every
+  // seam is crossed twice (pdf-lib's y runs upwards).
+  for (const d of [0, 10]) {
+    const lo = 80 - d, hi = 80 + d;
+    line(tl, hi, lo, 155, lo); line(tl, hi, 5, hi, lo); line(tr, 5, lo, lo, lo); line(tr, lo, 5, lo, lo);
+    line(bl, hi, hi, 155, hi); line(bl, hi, hi, hi, 155); line(br, 5, hi, lo, hi); line(br, lo, hi, lo, 155);
+  }
+  const { report } = await tile(Buffer.from(await doc.save()), { paper: "fit", dpi: DPI, log: () => {} });
+  assert.equal(report.pieces, 1); // the whole square, not four quarters
+});
+
 // The Sienna blouse prints its 4x4 grid as 14 pages, A3 A4 B1..D4: A1 and A2 have nothing on them and are left out.
 test("page labels place tiles in a grid with left-out cells", () => {
   const labels = ["A3", "A4", "B1", "B2", "B3", "B4", "C1", "C2", "C3", "C4", "D1", "D2", "D3", "D4"];
