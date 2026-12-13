@@ -196,6 +196,22 @@ function pairEdges(occ) {
   return joins;
 }
 
+// A page can hold pieces when it carries join letters, or a piece number and little else (instruction and diagram pages
+// are full of text). Others are skipped.
+const piecePages = (idx, texts, groups) => {
+  const lettered = new Set(groups.flatMap(g => g.occ.map(o => o.page)));
+  return idx.filter(i => lettered.has(i) || (texts.get(i).some(t => /^#\d+$/.test(t.str)) && texts.get(i).length <= 15));
+};
+
+// The pages of an open document that the letter path would read, for the page picker's default selection; [] when the
+// document has no join letters.
+export async function labeledPages(doc) {
+  const idx = [...Array(doc.numPages).keys()], texts = new Map();
+  for (const i of idx) { const page = await doc.getPage(i + 1); texts.set(i, await readText(page, page.getViewport({ scale: 1 }))); }
+  const groups = letterGroups(texts);
+  return groups.length ? piecePages(idx, texts, groups) : [];
+}
+
 export async function labeledPieces(buf, { dpi, pages, log = () => {}, host }) {
   const task = host.openPdf(buf), doc = await task.promise;
   try {
@@ -203,10 +219,7 @@ export async function labeledPieces(buf, { dpi, pages, log = () => {}, host }) {
     for (const i of idx) { const page = await doc.getPage(i + 1); pageObj.set(i, page); texts.set(i, await readText(page, page.getViewport({ scale: dpi / 72 }))); }
     const groups = letterGroups(texts);
     if (!groups.length) return null;
-    // A page can hold pieces when it carries join letters, or a piece number and little else (instruction and diagram pages
-    // are full of text). Others are skipped.
-    const lettered = new Set(groups.flatMap(g => g.occ.map(o => o.page)));
-    const wanted = idx.filter(i => lettered.has(i) || (texts.get(i).some(t => /^#\d+$/.test(t.str)) && texts.get(i).length <= 15));
+    const wanted = piecePages(idx, texts, groups);
     const frags = [], occs = [];
     for (const i of wanted) {
       log(`Reading page ${i + 1}`);

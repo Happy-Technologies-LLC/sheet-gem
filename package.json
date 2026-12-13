@@ -1,7 +1,7 @@
 {
   "name": "sheet-gem",
   "productName": "Sheet Gem",
-  "version": "1.2.2",
+  "version": "1.2.3",
   "description": "Combine tiled sewing pattern PDFs onto A0 and large-format sheets at true scale",
   "type": "module",
   "main": "electron/main.js",

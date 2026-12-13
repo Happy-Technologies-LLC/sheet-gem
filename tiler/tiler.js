@@ -6,7 +6,7 @@ import { createCanvas } from "@napi-rs/canvas";
 import sharp from "sharp";
 import { INK, dilate, dilate1D, erode, label, fillHoles, transpose, rot90 } from "./image.js";
 import { pack } from "./pack.js";
-import { labeledPieces } from "./labeled.js";
+import { labeledPieces, labeledPages } from "./labeled.js";
 
 export const PAPERS = { A0: [841, 1189], A1: [594, 841], A2: [420, 594], A3: [297, 420], "ARCH-E": [914, 1219], "ARCH-D": [610, 914] };
 const FOOT = (i, n) => `Sheet ${i}/${n} - print at 100% / Actual Size. Verify the test square before cutting.`;
@@ -697,6 +697,10 @@ export async function inspect(buf, { log = () => {} } = {}) {
         .resize({ width: THUMB_W }).toColourspace("b-w").png().toBuffer();
       pages.push({ index: i, wMm: Math.round(vp.width / 72 * 254) / 10, hMm: Math.round(vp.height / 72 * 254) / 10, tile: !!borderBox(img, THUMB_DARK), thumb });
     }
+    // Letter-labeled patterns are tiled by their letters (tile() tries that first), so their piece pages are the default
+    // selection; the boxes some of their pages carry would otherwise pass for tile frames.
+    const lettered = new Set(await labeledPages(doc));
+    if (lettered.size) for (const p of pages) p.tile = lettered.has(p.index);
     log("Looking for size sections");
     let sections = await outlineSections(doc).catch(() => []);
     if (sections.length < 2) sections = await linkSections(doc).catch(() => []);
