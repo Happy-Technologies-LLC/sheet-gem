@@ -3,7 +3,7 @@
 // Pine Patterns files use (solid outlines, blue 24 pt letters, a piece number) at a smaller size.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { PDFDocument, StandardFonts, rgb } from "pdf-lib";
+import { PDFDocument, StandardFonts, rgb } from "@cantoo/pdf-lib";
 import { tile, inspect } from "../tiler/tiler.js";
 
 const DPI = 150, pt = v => v / 25.4 * 72, k = rgb(0, 0, 0), blue = rgb(0.1, 0.2, 0.9);

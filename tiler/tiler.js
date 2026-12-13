@@ -1,12 +1,13 @@
 import { createRequire } from "node:module";
 import path from "node:path";
 import * as pdfjs from "pdfjs-dist/legacy/build/pdf.mjs";
-import { PDFDocument } from "pdf-lib";
+import { PDFDocument } from "@cantoo/pdf-lib";
 import { createCanvas } from "@napi-rs/canvas";
 import sharp from "sharp";
 import { INK, dilate, dilate1D, erode, label, fillHoles, transpose, rot90 } from "./image.js";
 import { pack } from "./pack.js";
 import { labeledPieces, labeledPages } from "./labeled.js";
+import { joinWholePages, pageEdges, planGrid } from "./whole.js";
 
 export const PAPERS = { A0: [841, 1189], A1: [594, 841], A2: [420, 594], A3: [297, 420], "ARCH-E": [914, 1219], "ARCH-D": [610, 914] };
 const FOOT = (i, n) => `Sheet ${i}/${n} - print at 100% / Actual Size. Verify the test square before cutting.`;
@@ -500,7 +501,15 @@ export async function tile(buf, opts = {}) {
   // Patterns whose pages carry paired join letters instead of tile frames are assembled from those letters.
   const joined = opts.cols ? null : await labeledPieces(buf, { dpi, pages: opts.pages, log, host: { openPdf, render, whitenPaper } });
   if (joined) return output(joined.imgs, { dpi, paper, previewScale, margin, gap, rotate, bold, log }, { tiles: joined.tiles, grid: null, skipped: joined.skipped, marks: joined.marks });
-  const { tiles, W, H, lw, skipped } = await loadTiles(buf, dpi, opts.pages, log);
+  let loaded;
+  try { loaded = await loadTiles(buf, dpi, opts.pages, log); }
+  catch (e) {
+    // Full-size pages that butt edge to edge carry no tile frames; the error stands when they don't join either.
+    const whole = opts.cols || e.message !== "No tile border boxes found" ? null : await joinWholePages(buf, { pages: opts.pages, log, dpi, previewScale, host: { openPdf, render } });
+    if (whole) return whole;
+    throw e;
+  }
+  const { tiles, W, H, lw, skipped } = loaded;
   const n = tiles.length;
   log(`${n} tiles, tile ${(W / dpi * 25.4).toFixed(1)}x${(H / dpi * 25.4).toFixed(1)}mm, skipped pages [${skipped.map(i => i + 1)}]`);
   let grid = opts.cols ? { cols: opts.cols, rows: Math.ceil(n / opts.cols), cells: [...Array(n).keys()] } : labelGrid(tiles.map(t => t.label));
@@ -688,19 +697,22 @@ async function linkSections(doc) {
 export async function inspect(buf, { log = () => {} } = {}) {
   const task = openPdf(buf);
   try {
-    const doc = await task.promise, pages = [];
+    const doc = await task.promise, pages = [], edges = [];
     for (let i = 0; i < doc.numPages; i++) {
       if (i % 10 === 0) log(`Reading page ${i + 1} of ${doc.numPages}`);
       const page = await doc.getPage(i + 1), vp = page.getViewport({ scale: 1 });
       const img = await render(page, THUMB_DPI);
       const thumb = await sharp(Buffer.from(img.data.buffer, img.data.byteOffset, img.data.length), { raw: { width: img.w, height: img.h, channels: 1 } })
         .resize({ width: THUMB_W }).toColourspace("b-w").png().toBuffer();
+      edges.push(pageEdges(img, THUMB_DPI));
       pages.push({ index: i, wMm: Math.round(vp.width / 72 * 254) / 10, hMm: Math.round(vp.height / 72 * 254) / 10, tile: !!borderBox(img, THUMB_DARK), thumb });
     }
     // Letter-labeled patterns are tiled by their letters (tile() tries that first), so their piece pages are the default
     // selection; the boxes some of their pages carry would otherwise pass for tile frames.
     const lettered = new Set(await labeledPages(doc));
     if (lettered.size) for (const p of pages) p.tile = lettered.has(p.index);
+    // Full-size pages that butt edge to edge have no tile frames; they are the default selection when they join.
+    if (pages.length > 1 && !pages.some(p => p.tile) && planGrid(edges)) for (const p of pages) p.tile = true;
     log("Looking for size sections");
     let sections = await outlineSections(doc).catch(() => []);
     if (sections.length < 2) sections = await linkSections(doc).catch(() => []);
