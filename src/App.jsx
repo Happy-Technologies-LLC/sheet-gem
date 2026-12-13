@@ -234,10 +234,11 @@ export default function App() {
           {state === "done" && r && (
             <div className="done">
               <p className="summary">
+                {r.joinedPages ? `Joined ${r.joinedPages} full-size pages edge to edge, ${Math.round(r.paperMm[0])} × ${Math.round(r.paperMm[1])} mm. Colors and line weights are kept. Paper size, bold and rotate don't apply to a whole-page join.` : <>
                 {r.pieces} {r.pieces === 1 ? "piece" : "pieces"} from {r.tiles} {r.tiles === 1 ? "page" : "pages"}
                 {r.grid && !result.fit && r.tiles > 1 ? ` (${r.grid[0]} rows of ${r.grid[1]})` : ""} on{" "}
                 {result.fit ? `one sheet, ${Math.round(r.paperMm[0])} × ${Math.round(r.paperMm[1])} mm` : r.sheets === 1 ? "one sheet" : `${r.sheets} sheets`}.{r.rotated ? ` ${r.rotated} turned to fit.` : ""}
-                {r.matchMarks ? ` Removed ${r.matchMarks} page-matching ${r.matchMarks === 1 ? "mark" : "marks"}.` : ""}
+                {r.matchMarks ? ` Removed ${r.matchMarks} page-matching ${r.matchMarks === 1 ? "mark" : "marks"}.` : ""}</>}
               </p>
               <button className="primary" onClick={save}><i className="fa-solid fa-download" aria-hidden="true" /> Save PDF</button>
               {saved && <p className="saved"><i className="fa-solid fa-circle-check" aria-hidden="true" /> Saved. <button className="link" onClick={() => api.reveal(saved)}>Show in folder</button></p>}
