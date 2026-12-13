@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { PDFDocument, StandardFonts, rgb } from "pdf-lib";
-import { tile } from "../tiler/tiler.js";
+import { tile, inspect } from "../tiler/tiler.js";
 
 const DPI = 150, pt = v => v / 25.4 * 72, k = rgb(0, 0, 0), blue = rgb(0.1, 0.2, 0.9);
 const opts = { paper: "fit", dpi: DPI, margin: 10, gap: 10, log: () => {} };
@@ -37,6 +37,19 @@ test("a piece split over two pages is joined along its lettered cut", async () =
   // and no longer than margins and the footer add.
   const [w, h] = joined.report.paperMm;
   assert.ok(Math.max(w, h) >= 190 && Math.max(w, h) <= 215, `size ${w}x${h}`);
+});
+
+// The app preselects the pages inspect() marks `tile`. A boxed cover passes for a tile frame, so without the letter pages
+// taking over, 1.2.2 sent only the cover to the tiler and found no pieces.
+test("inspect marks the lettered pages as pattern pages, not a boxed cover", async () => {
+  const pdf = await build(page => {
+    const cover = page(), a = page(), b = page();
+    cover.rect(10, 15, 180, 250); cover.text("Pine Patterns", 40, 60, 18); cover.text("How to print this pattern at full size", 20, 90, 10);
+    a.rect(10, 60, 90, 100); a.text("A", 86, 115, 24, blue); a.text("#1", 40, 115);
+    b.rect(20, 60, 80, 100); b.text("A", 25, 115, 24, blue);
+  });
+  const { pages } = await inspect(pdf);
+  assert.deepEqual(pages.map(p => p.tile), [false, true, true]);
 });
 
 test("two strips on one page are joined end to end by a letter pair", async () => {
